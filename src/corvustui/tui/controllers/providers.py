@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from corvustui.config.settings import ProviderType, active_env_file, get_settings
+from corvustui.config.settings import (
+    ProviderType,
+    active_env_file,
+    get_settings,
+    sanitize_api_key,
+)
 from corvustui.providers import ProviderFactory
 
 
@@ -131,7 +136,7 @@ def get_provider_api_key(provider_type: ProviderType) -> str | None:
     attr = _API_KEY_ATTR.get(provider_type)
     if not attr:
         return None
-    return getattr(get_settings(), attr, None)
+    return sanitize_api_key(getattr(get_settings(), attr, None))
 
 
 def get_provider_base_url(provider_type: ProviderType) -> str:
@@ -200,7 +205,7 @@ def save_provider_credentials(
     env_updates: dict[str, str | None] = {}
 
     if spec.env_key is not None and provider_type in _API_KEY_ATTR:
-        clean_key = api_key.strip() if api_key else None
+        clean_key = sanitize_api_key(api_key)
         setattr(settings, _API_KEY_ATTR[provider_type], clean_key or None)
         if clean_key:
             os.environ[spec.env_key] = clean_key
@@ -210,7 +215,7 @@ def save_provider_credentials(
             env_updates[spec.env_key] = None
 
     if base_url is not None:
-        clean_url = base_url.strip() or spec.default_base_url
+        clean_url = base_url.strip().strip("\"'") or spec.default_base_url
         setattr(settings, _BASE_URL_ATTR[provider_type], clean_url)
         os.environ[spec.base_url_env] = clean_url
         env_updates[spec.base_url_env] = clean_url

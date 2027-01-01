@@ -117,6 +117,23 @@ def test_settings_loads_home_env_and_project_env_overrides(tmp_path, monkeypatch
     assert loaded.openrouter_base_url == "https://home.invalid/v1"
 
 
+def test_settings_sanitizes_pasted_api_key_decorations():
+    from corvustui.config.settings import Settings
+
+    loaded = Settings(
+        _env_file=None,
+        openrouter_api_key="api: sk-or-v1-abc123",
+        openai_api_key=' "Bearer sk-openai-abc123" ',
+        anthropic_api_key="   ",
+        groq_api_key="gsk_abc\ndef",
+    )
+
+    assert loaded.openrouter_api_key == "sk-or-v1-abc123"
+    assert loaded.openai_api_key == "sk-openai-abc123"
+    assert loaded.anthropic_api_key is None
+    assert loaded.groq_api_key == "gsk_abcdef"
+
+
 def test_models_command_shows_dynamic_names(monkeypatch):
     async def fake_status(provider_type):
         return ["dynamic-model-a", "dynamic-model-b"], None

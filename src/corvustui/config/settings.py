@@ -10,6 +10,58 @@ from typing import Any
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_API_KEY_FIELDS = (
+    "openai_api_key",
+    "anthropic_api_key",
+    "groq_api_key",
+    "gemini_api_key",
+    "openrouter_api_key",
+    "opencode_api_key",
+    "grok_api_key",
+    "tavily_api_key",
+)
+
+
+def sanitize_api_key(value: Any) -> Any:
+    """Normalize an API key pasted or stored with accidental decoration.
+
+    Users frequently paste keys together with dashboard labels or auth-scheme
+    prefixes (for example ``api: sk-or-...`` or ``Bearer sk-...``), or with
+    surrounding whitespace/quotes. Those characters produce confusing server
+    errors such as "Missing Authentication header" even though the key itself
+    is valid. API keys never contain whitespace, so strip it along with common
+    copy/paste prefixes.
+    """
+
+    if not isinstance(value, str):
+        return value
+
+    text = value.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        text = text[1:-1].strip()
+
+    prefixes = (
+        "authorization:",
+        "api key:",
+        "api_key:",
+        "api-key:",
+        "apikey:",
+        "api:",
+        "bearer ",
+    )
+    changed = True
+    while changed and text:
+        changed = False
+        lowered = text.lower()
+        for prefix in prefixes:
+            if lowered.startswith(prefix):
+                text = text[len(prefix):].strip()
+                changed = True
+                break
+
+    text = "".join(text.split()).strip("\"'")
+    return text or None
+
 
 def env_file_candidates() -> tuple[Path, ...]:
     """Return .env files in load order: user home first, project cwd second.
@@ -165,6 +217,11 @@ class Settings(BaseSettings):
     embedding_model: str = "all-MiniLM-L6-v2"
     rag_top_k: int = 5
     rag_similarity_threshold: float = 0.7
+
+    @field_validator(*_API_KEY_FIELDS, mode="before")
+    @classmethod
+    def clean_api_key(cls, v: Any) -> Any:
+        return sanitize_api_key(v)
 
     @field_validator(
         "data_dir",

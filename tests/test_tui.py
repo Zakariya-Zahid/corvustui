@@ -709,6 +709,28 @@ def test_save_provider_credentials_updates_existing_home_env(tmp_path, monkeypat
         save_provider_credentials(ProviderType.OPENAI, api_key="", env_path=home_env)
 
 
+def test_save_provider_credentials_sanitizes_pasted_key_and_url(tmp_path, monkeypatch):
+    from corvustui.config.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "openrouter_api_key", None)
+    monkeypatch.setattr(settings, "openrouter_base_url", "https://openrouter.ai/api/v1")
+    env_file = tmp_path / ".env"
+
+    save_provider_credentials(
+        ProviderType.OPENROUTER,
+        api_key="api: sk-or-v1-test-key-12345678",
+        base_url=' "https://openrouter.ai/api/v1" ',
+        env_path=env_file,
+    )
+
+    text = env_file.read_text(encoding="utf-8")
+    assert "CORVUS_OPENROUTER_API_KEY=sk-or-v1-test-key-12345678" in text
+    assert "CORVUS_OPENROUTER_BASE_URL=https://openrouter.ai/api/v1" in text
+    assert "api:" not in text
+    assert settings.openrouter_api_key == "sk-or-v1-test-key-12345678"
+
+
 def test_connect_provider_specs_cover_all_provider_types():
     from corvustui.tui.controllers import PROVIDER_SPECS
 
@@ -770,6 +792,70 @@ async def test_connect_screen_lists_opencode_provider():
         assert screen.query_one("#connect-url-input", Input).value == (
             "https://opencode.ai/inference/openai/v1"
         )
+
+
+async def test_connect_screen_openrouter_shows_own_url_and_cleans_key(
+    tmp_path, monkeypatch
+):
+    from corvustui.config.settings import get_settings
+    from corvustui.tui.controllers import providers as providers_controller
+    from corvustui.tui.widgets import connect_modal
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "openrouter_api_key", None)
+    monkeypatch.setattr(settings, "openrouter_base_url", "https://openrouter.ai/api/v1")
+    monkeypatch.setattr(
+        settings, "opencode_base_url", "https://opencode.ai/inference/openai/v1"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("CORVUS_OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("CORVUS_OPENROUTER_BASE_URL", raising=False)
+
+    async def fake_test_and_list(provider_type, timeout=8.0):
+        assert provider_type == ProviderType.OPENROUTER
+        return ["deepseek/deepseek-chat-v3:free"], None
+
+    monkeypatch.setattr(connect_modal, "test_and_list_models", fake_test_and_list)
+    monkeypatch.setattr(
+        providers_controller,
+        "test_and_list_models",
+        lambda provider_type, timeout=8.0: asyncio.sleep(0, result=([], None)),
+    )
+
+    app = CorvusTUIApp(agent=FakeAgent())
+    async with app.run_test(size=(110, 34)) as pilot:
+        await _wait_for(pilot, lambda: app._agent_ready)
+        app.query_one("#input-area", InputArea).value = "/connect"
+        app.query_one("#prompt-input").focus()
+        await pilot.press("enter")
+        await _wait_for(
+            pilot, lambda: isinstance(app.screen, ConnectProviderScreen), timeout=3.0
+        )
+
+        screen = app.screen
+        screen.query_one("#connect-search", Input).value = "openrouter"
+        await pilot.pause(0.05)
+        await pilot.press("enter")
+        await pilot.pause(0.05)
+        assert screen.query_one("#connect-url-input", Input).value == (
+            "https://openrouter.ai/api/v1"
+        )
+
+        screen.query_one("#connect-key-input", Input).value = (
+            "api: sk-or-v1-test-key-12345678"
+        )
+        await pilot.click("#connect-save")
+        await _wait_for(
+            pilot, lambda: isinstance(app.screen, ModelPickerScreen), timeout=3.0
+        )
+
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "CORVUS_OPENROUTER_API_KEY=sk-or-v1-test-key-12345678" in env_text
+    assert "CORVUS_OPENROUTER_BASE_URL=https://openrouter.ai/api/v1" in env_text
+    assert "api:" not in env_text
+    assert settings.openrouter_api_key == "sk-or-v1-test-key-12345678"
 
 
 async def test_slash_autocomplete_command_palette_model_picker_and_connect(tmp_path, monkeypatch):
