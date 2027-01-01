@@ -848,7 +848,7 @@ async def test_connect_screen_openrouter_shows_own_url_and_cleans_key(
         )
         await pilot.click("#connect-save")
         await _wait_for(
-            pilot, lambda: not isinstance(app.screen, ConnectProviderScreen), timeout=3.0
+            pilot, lambda: isinstance(app.screen, ModelPickerScreen), timeout=3.0
         )
 
     env_text = (tmp_path / ".env").read_text(encoding="utf-8")
