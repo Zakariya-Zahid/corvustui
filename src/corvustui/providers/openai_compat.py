@@ -52,11 +52,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 self.provider_type,
             )
 
-    async def list_models(self) -> list[str]:
-        """Fetch available models from the API.
-
-        Raises a specific error instead of returning a fabricated list.
-        """
+    async def _fetch_model_entries(self) -> list[dict[str, Any]]:
+        """Fetch the raw model entries from the OpenAI-compatible /models endpoint."""
         if not self._client:
             raise RuntimeError("Provider not initialized. Use async context manager.")
         if not self.api_key:
@@ -97,7 +94,19 @@ class OpenAICompatibleProvider(BaseProvider):
                 response.status_code,
             ) from exc
 
-        return [model["id"] for model in data.get("data", []) if model.get("id")]
+        return [
+            entry
+            for entry in data.get("data", [])
+            if isinstance(entry, dict)
+        ]
+
+    async def list_models(self) -> list[str]:
+        """Fetch available models from the API.
+
+        Raises a specific error instead of returning a fabricated list.
+        """
+        entries = await self._fetch_model_entries()
+        return [model["id"] for model in entries if model.get("id")]
 
     def _convert_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         openai_messages = []
@@ -385,6 +394,25 @@ class GroqProvider(OpenAICompatibleProvider):
 class OpenRouterProvider(OpenAICompatibleProvider):
     """OpenRouter API provider (OpenAI-compatible)."""
     provider_type = ProviderType.OPENROUTER
+
+
+class OpenCodeProvider(OpenAICompatibleProvider):
+    """OpenCode Models API provider (OpenAI-compatible)."""
+    provider_type = ProviderType.OPENCODE
+
+    async def list_models(self) -> list[str]:
+        """List chat models only.
+
+        The OpenCode catalog also contains image, video, embedding, speech,
+        transcription, and realtime entries, which are not usable by the
+        chat-completions agent loop.
+        """
+        entries = await self._fetch_model_entries()
+        return [
+            entry["id"]
+            for entry in entries
+            if entry.get("id") and entry.get("type", "chat") == "chat"
+        ]
 
 
 class GrokProvider(OpenAICompatibleProvider):

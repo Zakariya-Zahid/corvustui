@@ -30,6 +30,7 @@ def test_provider_factory_uses_provider_specific_default_models(monkeypatch):
         ProviderType.GROQ: settings.groq_default_model,
         ProviderType.GEMINI: settings.gemini_default_model,
         ProviderType.OPENROUTER: settings.openrouter_default_model,
+        ProviderType.OPENCODE: settings.opencode_default_model,
         ProviderType.GROK: settings.grok_default_model,
     }
 
@@ -45,6 +46,19 @@ def test_provider_factory_uses_provider_specific_default_models(monkeypatch):
         provider = ProviderFactory.create(provider_type)
         assert provider.model == model
         assert "qwen" not in provider.model.lower() or provider_type == ProviderType.OLLAMA
+
+
+def test_provider_factory_opencode_uses_settings(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "opencode_api_key", "oc_sk_test_1234567890")
+    monkeypatch.setattr(settings, "opencode_base_url", "https://opencode.example/v1")
+
+    provider = ProviderFactory.create(ProviderType.OPENCODE)
+
+    assert provider.provider_type == ProviderType.OPENCODE
+    assert provider.model == settings.opencode_default_model
+    assert provider.api_key == "oc_sk_test_1234567890"
+    assert provider.base_url == "https://opencode.example/v1"
 
 
 def test_tool_registry():

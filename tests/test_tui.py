@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("textual")
 
 from textual.app import App, ComposeResult
-from textual.widgets import Static
+from textual.widgets import Input, OptionList, Static
 
 from corvustui.core.agent import AgentConfig
 from corvustui.providers import (
@@ -680,6 +680,69 @@ def test_tui_cli_requires_interactive_terminal(monkeypatch):
 
     assert result.exit_code != 0
     assert "interactive terminal" in result.output
+
+
+def test_connect_provider_specs_cover_all_provider_types():
+    from corvustui.tui.controllers import PROVIDER_SPECS
+
+    assert {spec.provider_type for spec in PROVIDER_SPECS} == set(ProviderType)
+
+
+def test_save_provider_credentials_supports_opencode(tmp_path, monkeypatch):
+    from corvustui.config.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "opencode_api_key", None)
+    monkeypatch.setattr(
+        settings, "opencode_base_url", "https://opencode.ai/inference/openai/v1"
+    )
+    monkeypatch.setenv("CORVUS_OPENCODE_API_KEY", "")
+    monkeypatch.setenv(
+        "CORVUS_OPENCODE_BASE_URL", "https://opencode.ai/inference/openai/v1"
+    )
+    env_file = tmp_path / ".env"
+
+    save_provider_credentials(
+        ProviderType.OPENCODE,
+        api_key="oc_sk_test_1234567890",
+        base_url="https://opencode.ai/inference/openai/v1",
+        env_path=env_file,
+    )
+
+    text = env_file.read_text(encoding="utf-8")
+    assert "CORVUS_OPENCODE_API_KEY=oc_sk_test_1234567890" in text
+    assert (
+        "CORVUS_OPENCODE_BASE_URL=https://opencode.ai/inference/openai/v1" in text
+    )
+    assert settings.opencode_api_key == "oc_sk_test_1234567890"
+
+
+async def test_connect_screen_lists_opencode_provider():
+    app = CorvusTUIApp(agent=FakeAgent())
+
+    async with app.run_test(size=(110, 34)) as pilot:
+        await _wait_for(pilot, lambda: app._agent_ready)
+        app.query_one("#input-area", InputArea).value = "/connect"
+        app.query_one("#prompt-input").focus()
+        await pilot.press("enter")
+        await _wait_for(
+            pilot, lambda: isinstance(app.screen, ConnectProviderScreen), timeout=3.0
+        )
+
+        screen = app.screen
+        screen.query_one("#connect-search", Input).value = "opencode"
+        await pilot.pause(0.05)
+        options = screen.query_one("#connect-list", OptionList)
+        option_ids = [
+            options.get_option_at_index(i).id for i in range(options.option_count)
+        ]
+        assert option_ids == [ProviderType.OPENCODE.value]
+
+        await pilot.press("enter")
+        await pilot.pause(0.05)
+        assert screen.query_one("#connect-url-input", Input).value == (
+            "https://opencode.ai/inference/openai/v1"
+        )
 
 
 async def test_slash_autocomplete_command_palette_model_picker_and_connect(tmp_path, monkeypatch):

@@ -25,7 +25,7 @@ class PaletteCommand:
 
 PALETTE_COMMANDS: list[PaletteCommand] = [
     PaletteCommand("switch_model", "Suggested", "Switch model", "ctrl+o", "model provider llm"),
-    PaletteCommand("connect_provider", "Suggested", "Connect a provider (API key)", "ctrl+a", "connect api key cloud openai anthropic groq gemini openrouter"),
+    PaletteCommand("connect_provider", "Suggested", "Connect a provider (API key)", "ctrl+a", "connect api key cloud openai anthropic groq gemini openrouter opencode"),
     PaletteCommand("clear_chat", "Suggested", "Clear session & context", "ctrl+l", "reset new"),
     PaletteCommand("toggle_focus", "Workspace", "Toggle focus mode (hide thinking)", "ctrl+f", "focus compact"),
     PaletteCommand("toggle_sidebar", "Workspace", "Toggle workspace sidebar", "ctrl+b", "sidebar files"),

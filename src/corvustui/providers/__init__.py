@@ -26,6 +26,7 @@ from corvustui.providers.openai_compat import (
     GrokProvider,
     GroqProvider,
     OpenAIProvider,
+    OpenCodeProvider,
     OpenRouterProvider,
 )
 
@@ -34,6 +35,7 @@ ProviderFactory.register(ProviderType.OLLAMA, OllamaProvider)
 ProviderFactory.register(ProviderType.OPENAI, OpenAIProvider)
 ProviderFactory.register(ProviderType.GROQ, GroqProvider)
 ProviderFactory.register(ProviderType.OPENROUTER, OpenRouterProvider)
+ProviderFactory.register(ProviderType.OPENCODE, OpenCodeProvider)
 ProviderFactory.register(ProviderType.GROK, GrokProvider)
 ProviderFactory.register(ProviderType.ANTHROPIC, AnthropicProvider)
 ProviderFactory.register(ProviderType.GEMINI, GeminiProvider)
@@ -60,6 +62,7 @@ __all__ = [
     "OpenAIProvider",
     "GroqProvider",
     "OpenRouterProvider",
+    "OpenCodeProvider",
     "GrokProvider",
     "AnthropicProvider",
     "GeminiProvider",

@@ -6,12 +6,12 @@
 
 A high-performance, open-source terminal interface and agentic execution
 engine that unifies local LLMs (via Ollama) and cloud APIs (OpenAI, Anthropic,
-Gemini, Groq, OpenRouter, Grok) in one terminal environment. It ships a
+Gemini, Groq, OpenRouter, OpenCode, Grok) in one terminal environment. It ships a
 Rich/Click CLI and an interactive Textual TUI.
 
 ## Features
 
-- **Multi-Provider Support**: Seamless routing across Ollama, OpenAI, Anthropic, Groq, Gemini, OpenRouter, and Grok
+- **Multi-Provider Support**: Seamless routing across Ollama, OpenAI, Anthropic, Groq, Gemini, OpenRouter, OpenCode, and Grok
 - **ReAct Execution Loop**: Custom Reasoning + Acting loop with error recovery and auto-repair
 - **Context Management**: Token counting, sliding window, and automatic summarization
 - **Tool System**: Built-in tools (file ops, shell, web search) + extensible registry
@@ -442,6 +442,8 @@ Key variables:
 - `CORVUS_GROQ_API_KEY`: Groq API key
 - `CORVUS_GEMINI_API_KEY`: Google Gemini API key
 - `CORVUS_OPENROUTER_API_KEY`: OpenRouter API key
+- `CORVUS_OPENCODE_API_KEY`: OpenCode API key
+- `CORVUS_OPENCODE_BASE_URL`: OpenCode inference base URL (default `https://opencode.ai/inference/openai/v1`)
 - `CORVUS_GROK_API_KEY`: xAI Grok API key
 - `CORVUS_TAVILY_API_KEY`: Tavily web search API key
 - `CORVUS_MCP_SERVERS_CONFIG`: Default MCP server config path
@@ -507,7 +509,7 @@ quality gates.
 ## Roadmap (FYP Phases)
 
 - [x] **Phase 1**: Provider abstraction + ReAct loop (Module 1)
-  - Complete: seven providers, live model listing/validation, hardened ReAct
+  - Complete: eight providers, live model listing/validation, hardened ReAct
     loop, built-in tools, context management, tests, Bend proof gate.
 - [x] **Phase 2**: MCP protocol + Safety guardrails (Module 2)
   - Complete: in-tree JSON-RPC MCP client (stdio + Streamable HTTP), config
