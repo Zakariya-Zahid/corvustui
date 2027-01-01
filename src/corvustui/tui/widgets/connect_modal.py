@@ -13,6 +13,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
+from corvustui.config.settings import sanitize_api_key
 from corvustui.providers import ProviderType
 from corvustui.tui.controllers.providers import (
     PROVIDER_SPECS,
@@ -217,8 +218,8 @@ class ConnectProviderScreen(ModalScreen[ProviderType | None]):
         if self._selected_spec is None:
             return
         spec = self._selected_spec
-        key_val = self.query_one("#connect-key-input", Input).value.strip()
-        url_val = self.query_one("#connect-url-input", Input).value.strip()
+        key_val = sanitize_api_key(self.query_one("#connect-key-input", Input).value) or ""
+        url_val = self.query_one("#connect-url-input", Input).value.strip().strip("\"'")
         status_msg = self.query_one("#connect-status-msg", Static)
 
         if spec.requires_api_key and not key_val:
