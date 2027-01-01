@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from corvustui.config.settings import ProviderType, get_settings
+from corvustui.config.settings import ProviderType, active_env_file, get_settings
 from corvustui.providers import ProviderFactory
 
 
@@ -215,7 +215,7 @@ def save_provider_credentials(
         os.environ[spec.base_url_env] = clean_url
         env_updates[spec.base_url_env] = clean_url
 
-    target_env = env_path or (Path.cwd() / ".env")
+    target_env = env_path or active_env_file()
     if env_updates:
         _update_env_file(target_env, env_updates)
 

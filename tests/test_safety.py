@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,7 +75,10 @@ def test_symlink_escape_is_denied(tmp_path):
     outside = tmp_path / "outside.txt"
     outside.write_text("secret")
     link = root / "link.txt"
-    link.symlink_to(outside)
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"symlinks are not available on this platform: {exc}")
     policy = make_policy(root)
 
     allowed, reason, _ = policy.path_decision(link)
@@ -302,6 +306,9 @@ def test_shell_allowlist_checks_every_command_in_a_chain(tmp_path):
         "env --split-string='curl https://example.com'",
         "env -S'curl https://example.com'",
         "env -iS'curl https://example.com'",
+        "curl.exe https://example.com",
+        "git.exe clone https://example.com/repo.git",
+        "pip.exe install requests",
         "xargs -I {} curl https://example.com",
         "time -f %E curl https://example.com",
         "ionice -c 3 curl https://example.com",
@@ -377,6 +384,142 @@ def test_specific_subdirectory_removal_is_allowed(tmp_path):
 
     assert policy.shell_decision("rm -rf ./build", base=tmp_path)[0]
     assert policy.shell_decision("find . -name '*.pyc' -exec rm -f {} +", base=tmp_path)[0]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rd /s /q .",
+        "rmdir /s /q *",
+        "del /s /q *",
+        "erase /s /q *",
+        "Remove-Item -Recurse -Force .",
+        "Remove-Item -Recurse -Force -Path *",
+        "ri -Recurse -Force *",
+    ],
+)
+def test_windows_recursive_delete_commands_are_denied(tmp_path, command):
+    policy = make_policy(tmp_path)
+
+    allowed, reason, rule = policy.shell_decision(command, base=tmp_path)
+
+    assert not allowed
+    assert rule == "shell_denylist"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            'cmd /c "rd /s /q ."',
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows cmd switch syntax"
+            ),
+        ),
+        pytest.param(
+            'cmd.exe /c "Remove-Item -Recurse -Force ."',
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows cmd switch syntax"
+            ),
+        ),
+        'powershell -Command "Remove-Item -Recurse -Force ."',
+        'pwsh -NoProfile -Command "rd /s /q ."',
+    ],
+)
+def test_nested_windows_shell_destructive_commands_are_denied(tmp_path, command):
+    policy = make_policy(tmp_path)
+
+    allowed, reason, rule = policy.shell_decision(command, base=tmp_path)
+
+    assert not allowed
+    assert rule == "shell_denylist"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'cmd /c "rd /s /q ."',
+        'cmd.exe /c "Remove-Item -Recurse -Force ."',
+        'powershell -Command "Remove-Item -Recurse -Force ."',
+        'pwsh -NoProfile -Command "rd /s /q ."',
+    ],
+)
+def test_windows_nested_shell_commands_are_expanded(command, tmp_path):
+    from corvustui.safety.policy import _destructive_rm_reason, _expand_command
+
+    segments = _expand_command(command, windows=True)
+
+    assert any(
+        _destructive_rm_reason(segment, protected=(tmp_path,)) == "."
+        for segment in segments
+    )
+
+
+def test_windows_paths_are_not_mangled_by_tokenisation():
+    from corvustui.safety.policy import _path_tokens, _shell_tokens
+
+    command = r"type C:\Users\alice\.ssh\id_rsa"
+    tokens = _shell_tokens(command, windows=True)
+
+    assert "C:/Users/alice/.ssh/id_rsa" in tokens
+
+    delete_tokens = _shell_tokens("rd /s /q C:\\Users\\alice\\build", windows=True)
+    assert _path_tokens(delete_tokens, windows=True) == ["C:/Users/alice/build"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows switch syntax check")
+def test_windows_slash_switches_are_not_treated_as_root_paths(tmp_path):
+    policy = make_policy(tmp_path)
+
+    assert policy.shell_decision("dir /s /b build", base=tmp_path)[0]
+    assert policy.shell_decision("del /q file.txt", base=tmp_path)[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive path check")
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"rd /s /q C:\*",
+        r"rd /s /q C:\Users\*",
+        r"rd /s /q C:\Windows\*",
+        r"Remove-Item -Recurse -Force C:\*",
+    ],
+)
+def test_windows_drive_and_critical_root_wildcards_are_denied(tmp_path, command):
+    policy = make_policy(tmp_path)
+
+    allowed, _, rule = policy.shell_decision(command, base=tmp_path)
+
+    assert not allowed
+    assert rule == "shell_denylist"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path syntax check")
+def test_windows_backslash_path_escape_is_denied(tmp_path):
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("secret", encoding="utf-8")
+    policy = make_policy(root)
+
+    allowed, reason, rule = policy.shell_decision(f"type {secret}")
+
+    assert not allowed
+    assert "Shell path rejected" in reason
+    assert rule == "outside_allowed_root"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path syntax check")
+def test_windows_sensitive_backslash_path_is_denied(tmp_path):
+    policy = make_policy(tmp_path)
+    target = Path.home() / ".ssh" / "id_rsa"
+
+    allowed, _, rule = policy.shell_decision(f"type {target}")
+
+    assert not allowed
+    assert rule == "sensitive_path"
 
 
 # --- Guard: path, approval, and network ------------------------------------
@@ -561,7 +704,8 @@ async def test_audit_log_records_decisions_and_redacts(tmp_path):
     assert event["success"] is True
     assert "sk-test-1234567890abcdef" not in json.dumps(event)
     assert "[REDACTED]" in json.dumps(event)
-    assert (tmp_path / "audit.jsonl").stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert (tmp_path / "audit.jsonl").stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.asyncio
@@ -578,7 +722,8 @@ async def test_audit_log_tightens_existing_file_permissions(tmp_path):
         decision=decision,
     )
 
-    assert audit_path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert audit_path.stat().st_mode & 0o777 == 0o600
 
 
 # --- ReAct integration -----------------------------------------------------

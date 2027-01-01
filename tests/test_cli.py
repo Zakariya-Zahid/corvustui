@@ -87,6 +87,36 @@ def test_model_error_message_for_not_supported_listing():
     assert "--model" in message
 
 
+def test_settings_loads_home_env_and_project_env_overrides(tmp_path, monkeypatch):
+    from corvustui.config.settings import Settings, env_file_candidates
+
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    (home / ".env").write_text(
+        "CORVUS_OPENROUTER_API_KEY=home-key\n"
+        "CORVUS_OPENROUTER_BASE_URL=https://home.invalid/v1\n",
+        encoding="utf-8",
+    )
+    (project / ".env").write_text(
+        "CORVUS_OPENROUTER_API_KEY=project-key\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("CORVUS_OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("CORVUS_OPENROUTER_BASE_URL", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(project)
+
+    candidates = env_file_candidates()
+    assert candidates == (home / ".env", Path(".env"))
+
+    loaded = Settings(_env_file=candidates)
+    assert loaded.openrouter_api_key == "project-key"
+    assert loaded.openrouter_base_url == "https://home.invalid/v1"
+
+
 def test_models_command_shows_dynamic_names(monkeypatch):
     async def fake_status(provider_type):
         return ["dynamic-model-a", "dynamic-model-b"], None
@@ -228,6 +258,61 @@ def test_run_defaults_to_configured_provider(monkeypatch):
     assert result.exit_code == 0, result.output
     assert captured["provider"] == cli_module.settings.default_provider
     assert captured["model"] is None
+
+
+def test_tui_infers_provider_from_global_model(monkeypatch):
+    from corvustui.tui import app as tui_app_module
+
+    captured: dict[str, object] = {}
+
+    class FakeTUIApp:
+        def __init__(self, config):
+            captured["config"] = config
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(tui_app_module, "CorvusTUIApp", FakeTUIApp)
+    monkeypatch.setattr(
+        cli_module,
+        "sys",
+        SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: True)),
+    )
+
+    result = CliRunner().invoke(
+        cli_module.cli,
+        ["--model", "gpt-4o-mini", "tui"],
+    )
+
+    assert result.exit_code == 0, result.output
+    config = captured["config"]
+    assert config.provider_type == ProviderType.OPENAI
+    assert config.model == "gpt-4o-mini"
+
+
+def test_bench_infers_provider_from_global_model(monkeypatch):
+    from corvustui import benchmark as benchmark_module
+
+    captured: dict[str, object] = {}
+
+    class FakeRunner:
+        def __init__(self, config):
+            captured["config"] = config
+
+        async def run(self, tasks, on_result=None):
+            raise RuntimeError("config captured")
+
+    monkeypatch.setattr(benchmark_module, "BenchmarkRunner", FakeRunner)
+
+    result = CliRunner().invoke(
+        cli_module.cli,
+        ["--model", "claude-3-5-sonnet-latest", "bench"],
+    )
+
+    assert result.exit_code != 0
+    config = captured["config"]
+    assert config.provider_type == ProviderType.ANTHROPIC
+    assert config.model == "claude-3-5-sonnet-latest"
 
 
 def test_run_propagates_parent_max_iterations(monkeypatch):

@@ -50,6 +50,10 @@ _SENSITIVE_DIRS = (
 )
 _SENSITIVE_FILES = ("/etc/shadow", "/etc/sudoers", "/etc/gshadow")
 _ENV_FILE = re.compile(r"^\.env(?:\.(?:local|development|production|test|staging))?$")
+_SHELL_VAR_PATTERN = re.compile(
+    r"\$(?:(?:env:)?\{([A-Za-z_][A-Za-z0-9_]*)\}|(?:env:)?([A-Za-z_][A-Za-z0-9_]*))"
+)
+_UNEXPANDED_WINDOWS_VAR = re.compile(r"%[A-Za-z_][A-Za-z0-9_()]*%")
 
 # Catastrophic commands.  These are blocked even after approval unless the
 # policy is explicitly set to "unrestricted".
@@ -187,6 +191,120 @@ _WRAPPER_ARG_OPTIONS = {
     },
 }
 _DURATION_PATTERN = re.compile(r"\d+(?:\.\d+)?[smhd]?")
+_WINDOWS_SHORT_SWITCH = re.compile(
+    r"^/[A-Za-z0-9?](?::[A-Za-z0-9]+|[+-][A-Za-z0-9]+)?$"
+)
+_WINDOWS_MULTI_SWITCHES = {
+    "/active",
+    "/add",
+    "/change",
+    "/command",
+    "/copy",
+    "/create",
+    "/dcopy",
+    "/delete",
+    "/deny",
+    "/disable",
+    "/domain",
+    "/ed",
+    "/enable",
+    "/encodedcommand",
+    "/end",
+    "/fat",
+    "/fi",
+    "/fo",
+    "/grant",
+    "/im",
+    "/lev",
+    "/mir",
+    "/move",
+    "/nh",
+    "/ntfs",
+    "/persistent",
+    "/pid",
+    "/query",
+    "/remove",
+    "/reset",
+    "/rp",
+    "/ru",
+    "/run",
+    "/savecred",
+    "/sc",
+    "/sd",
+    "/sec",
+    "/setintegrity",
+    "/setowner",
+    "/st",
+    "/svc",
+    "/tn",
+    "/tr",
+    "/use",
+    "/user",
+    "/xa",
+    "/xb",
+    "/xc",
+    "/xd",
+    "/xf",
+    "/xn",
+    "/xo",
+}
+_WINDOWS_SLASH_SWITCH_COMMANDS = {
+    "attrib",
+    "bcdedit",
+    "call",
+    "chkdsk",
+    "cipher",
+    "cmd",
+    "color",
+    "comp",
+    "copy",
+    "defrag",
+    "del",
+    "diskpart",
+    "dir",
+    "erase",
+    "fc",
+    "findstr",
+    "format",
+    "fsutil",
+    "icacls",
+    "label",
+    "mode",
+    "move",
+    "net",
+    "netstat",
+    "nslookup",
+    "openfiles",
+    "pathping",
+    "ping",
+    "powercfg",
+    "prompt",
+    "query",
+    "rd",
+    "reg",
+    "ren",
+    "rename",
+    "rmdir",
+    "robocopy",
+    "route",
+    "sc",
+    "schtasks",
+    "set",
+    "shutdown",
+    "start",
+    "takeown",
+    "taskkill",
+    "tasklist",
+    "title",
+    "tracert",
+    "tree",
+    "tzutil",
+    "ver",
+    "vol",
+    "where",
+    "wmic",
+    "xcopy",
+}
 _CRITICAL_ROOTS = {
     "/",
     "/bin",
@@ -463,8 +581,8 @@ class SafetyPolicy:
                             "shell_cd_unknown",
                         )
                     target = str(Path.home())
-                expanded = os.path.expandvars(target)
-                if "$" in expanded:
+                expanded = _expand_shell_variables(target)
+                if _has_unexpanded_variable(expanded):
                     return (
                         False,
                         f"Shell directory change uses an unexpanded variable: "
@@ -481,8 +599,8 @@ class SafetyPolicy:
                 if _looks_like_path(command_token):
                     paths.append(command_token)
             for token in paths:
-                expanded = os.path.expandvars(token)
-                if "$" in expanded:
+                expanded = _expand_shell_variables(token)
+                if _has_unexpanded_variable(expanded):
                     return (
                         False,
                         f"Shell path uses an unexpanded variable: {token}",
@@ -549,9 +667,43 @@ def _directory_change_target(args: list[str]) -> tuple[str | None, str | None]:
     return args[position], None
 
 
-def _shell_tokens(command: str) -> list[str]:
+def _expand_shell_variables(value: str) -> str:
+    """Expand shell variables across POSIX, PowerShell, and cmd syntax."""
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2)
+        if name in os.environ:
+            return os.environ[name]
+        if name.upper() in {"HOME", "USERPROFILE"}:
+            return str(Path.home())
+        return match.group(0)
+
+    expanded = _SHELL_VAR_PATTERN.sub(replace, value)
+    return os.path.expandvars(expanded)
+
+
+def _has_unexpanded_variable(value: str) -> bool:
+    return (
+        "$" in value
+        or "`" in value
+        or bool(_UNEXPANDED_WINDOWS_VAR.search(value))
+    )
+
+
+def _shell_tokens(
+    command: str,
+    *,
+    windows: bool | None = None,
+) -> list[str]:
     """Tokenise a shell command, including operators and unquoted newlines."""
 
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        # shlex treats backslashes as escapes, which mangles Windows paths
+        # such as ``C:\Users\me\.ssh\id_rsa``.  Normalise them to forward
+        # slashes for policy analysis only; the command itself is untouched.
+        command = command.replace("\\", "/")
     normalised = _split_unquoted_newlines(command)
     lexer = shlex.shlex(normalised, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
@@ -608,23 +760,32 @@ def _command_segments(tokens: list[str]) -> list[list[str]]:
     return segments
 
 
-def _expand_command(command: str, depth: int = 0) -> list[list[str]]:
+def _expand_command(
+    command: str,
+    depth: int = 0,
+    *,
+    windows: bool | None = None,
+) -> list[list[str]]:
     """Tokenise a command and expand nested shells and substitutions."""
 
-    tokens = _shell_tokens(command)
+    if windows is None:
+        windows = os.name == "nt"
+    tokens = _shell_tokens(command, windows=windows)
     if not tokens:
         return []
 
-    segments = _expand_nested_segments(_command_segments(tokens), depth)
+    segments = _expand_nested_segments(_command_segments(tokens), depth, windows=windows)
     if depth < _MAX_NESTED_SHELL_DEPTH:
         for substitution in _command_substitutions(command):
-            segments.extend(_expand_command(substitution, depth + 1))
+            segments.extend(_expand_command(substitution, depth + 1, windows=windows))
     return segments
 
 
 def _expand_nested_segments(
     segments: list[list[str]],
     depth: int = 0,
+    *,
+    windows: bool | None = None,
 ) -> list[list[str]]:
     """Expand commands hidden in ``sh -c``, ``eval``, and ``find -exec``."""
 
@@ -635,13 +796,15 @@ def _expand_nested_segments(
             continue
 
         for subcommand in _exec_subcommands(segment):
-            expanded.extend(_expand_nested_segments([subcommand], depth + 1))
+            expanded.extend(
+                _expand_nested_segments([subcommand], depth + 1, windows=windows)
+            )
 
         for command in _env_split_commands(segment):
-            expanded.extend(_expand_command(command, depth + 1))
+            expanded.extend(_expand_command(command, depth + 1, windows=windows))
 
         for command in _nested_shell_commands(segment):
-            expanded.extend(_expand_command(command, depth + 1))
+            expanded.extend(_expand_command(command, depth + 1, windows=windows))
     return expanded
 
 
@@ -781,10 +944,27 @@ def _nested_shell_commands(tokens: list[str]) -> list[str]:
     if index is None:
         return []
 
-    name = Path(tokens[index]).name
+    name = _command_program(tokens, index)
     args = tokens[index + 1:]
     if name == "eval":
         return [" ".join(args)] if args else []
+
+    if name == "cmd":
+        for position, arg in enumerate(args):
+            if arg.lower() in {"/c", "/k"}:
+                if position + 1 < len(args):
+                    return [" ".join(args[position + 1:])]
+                return []
+        return []
+
+    if name in {"powershell", "pwsh"}:
+        for position, arg in enumerate(args):
+            if arg.lower() in {"-command", "-c", "/command", "/c"}:
+                if position + 1 < len(args):
+                    return [" ".join(args[position + 1:])]
+                return []
+        return []
+
     if name not in _SHELL_COMMANDS:
         return []
 
@@ -802,37 +982,124 @@ def _nested_shell_commands(tokens: list[str]) -> list[str]:
     return []
 
 
+def _command_program(tokens: list[str], index: int) -> str:
+    """Return a lowercase command name without a Windows ``.exe`` suffix."""
+
+    name = Path(tokens[index]).name.lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name
+
+
+def _critical_roots() -> set[str]:
+    roots = {os.path.normcase(os.path.normpath(path)) for path in _CRITICAL_ROOTS}
+    if os.name == "nt":
+        for key in (
+            "SystemRoot",
+            "WINDIR",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+        ):
+            value = os.environ.get(key)
+            if value:
+                roots.add(os.path.normcase(os.path.normpath(value)))
+        system_drive = os.environ.get("SystemDrive")
+        if system_drive:
+            roots.add(os.path.normcase(os.path.normpath(system_drive + os.sep)))
+        home_parent = Path.home().parent
+        if home_parent.name.lower() in {"home", "users"}:
+            roots.add(os.path.normcase(os.path.normpath(home_parent)))
+        try:
+            anchor = Path.cwd().anchor
+        except OSError:
+            anchor = ""
+        if anchor:
+            roots.add(os.path.normcase(os.path.normpath(anchor)))
+    return roots
+
+
 def _destructive_rm_reason(
     tokens: list[str],
     protected: Iterable[Path] = (),
 ) -> str | None:
-    """Return the target when ``rm -r`` targets a whole tree."""
+    """Return the target when a recursive delete targets a whole tree."""
 
     index = _command_index(tokens)
-    if index is None or Path(tokens[index]).name != "rm":
+    if index is None:
         return None
+    command = _command_program(tokens, index)
+    args = tokens[index + 1:]
 
     recursive = False
     end_of_options = False
     targets: list[str] = []
-    for arg in tokens[index + 1:]:
-        if not end_of_options and arg == "--":
-            end_of_options = True
-            continue
-        if not end_of_options and arg.startswith("-") and arg != "-":
-            if arg.startswith("--"):
-                if arg == "--recursive":
+
+    if command == "rm":
+        for arg in args:
+            if not end_of_options and arg == "--":
+                end_of_options = True
+                continue
+            if not end_of_options and arg.startswith("-") and arg != "-":
+                if arg.startswith("--"):
+                    if arg == "--recursive":
+                        recursive = True
+                elif "r" in arg[1:] or "R" in arg[1:]:
                     recursive = True
-            elif "r" in arg[1:] or "R" in arg[1:]:
+                continue
+            targets.append(arg)
+    elif command in {"rd", "rmdir", "del", "erase", "remove-item", "ri"}:
+        option_arguments = {
+            "-path",
+            "--path",
+            "-literalpath",
+            "-filter",
+            "-include",
+            "-exclude",
+            "-credential",
+            "-stream",
+        }
+        position = 0
+        while position < len(args):
+            arg = args[position]
+            lowered = arg.lower()
+            if not end_of_options and arg == "--":
+                end_of_options = True
+                position += 1
+                continue
+            if not end_of_options and lowered in option_arguments:
+                if position + 1 < len(args):
+                    targets.append(args[position + 1])
+                position += 2
+                continue
+            if not end_of_options and lowered in {"-recurse", "-r", "--recurse"}:
                 recursive = True
-            continue
-        targets.append(arg)
+                position += 1
+                continue
+            if not end_of_options and arg.startswith("-") and arg != "-":
+                position += 1
+                continue
+            if (
+                not end_of_options
+                and lowered.startswith("/")
+                and len(lowered) > 1
+                and set(lowered[1:]) <= set("sqfap")
+            ):
+                if "s" in lowered[1:]:
+                    recursive = True
+                position += 1
+                continue
+            targets.append(arg)
+            position += 1
+    else:
+        return None
 
     if not recursive:
         return None
 
     roots = tuple(_normalise_path(path) for path in protected)
     home = _normalise_path(Path.home())
+    base = roots[0] if roots else Path.cwd()
     wildcards = {
         ".",
         "..",
@@ -843,44 +1110,59 @@ def _destructive_rm_reason(
         "{}",
         str(home),
         f"{home}/*",
+        f"{home}/**",
     }
+    wildcards = {pattern.replace("\\", "/") for pattern in wildcards}
+    critical_roots = _critical_roots()
 
     if not targets:
         # ``find . | xargs rm -rf`` receives its targets on stdin.
         for token in tokens[:index]:
-            if Path(token).name in {"xargs", "parallel"}:
+            if Path(token).name.lower() in {"xargs", "parallel"}:
                 return "<input>"
         return None
 
     for target in targets:
-        expanded = os.path.expanduser(os.path.expandvars(target))
-        pwd = str(protected[0]) if protected else os.getcwd()
+        expanded = _expand_shell_variables(target)
         env_pwd = os.environ.get("PWD")
         if env_pwd and ("$PWD" in target or "${PWD}" in target):
             # The guard's base is authoritative even when the process PWD
             # points somewhere else (as in a test harness).
-            expanded = expanded.replace(env_pwd, pwd)
-        if target in {"$OLDPWD", "${OLDPWD}"}:
+            expanded = expanded.replace(env_pwd, str(base))
+        if target in {"$OLDPWD", "${OLDPWD}", "%CD%"}:
             return target
-        if "$" in expanded or "`" in expanded:
+        if _has_unexpanded_variable(expanded):
             # An unexpanded variable or command substitution cannot be
             # checked statically; recursive removal must not proceed.
             return target
+        expanded = os.path.expanduser(expanded)
         normalised = os.path.normpath(expanded)
-        if normalised in wildcards:
+        slash_form = normalised.replace("\\", "/")
+        if normalised in wildcards or slash_form in wildcards:
             return target
 
         candidate = Path(normalised)
         if not candidate.is_absolute():
-            candidate = (roots[0] if roots else Path.cwd()) / candidate
+            candidate = base / candidate
         candidate = _normalise_path(candidate)
+        candidate_key = os.path.normcase(str(candidate))
 
-        if str(candidate) in _CRITICAL_ROOTS or candidate == home:
+        if (
+            candidate_key in critical_roots
+            or candidate == home
+            or candidate.parent == candidate
+        ):
             return target
+        if candidate.name in {"*", "**"}:
+            parent = _normalise_path(candidate.parent)
+            parent_key = os.path.normcase(str(parent))
+            if parent_key in critical_roots or parent.parent == parent:
+                return target
         for root in roots:
             if root.is_relative_to(candidate):
                 return target
-            if str(candidate) in {f"{root}/*", f"{root}/**"}:
+            root_slash = str(root).replace("\\", "/")
+            if slash_form in {f"{root_slash}/*", f"{root_slash}/**"}:
                 return target
     return None
 
@@ -942,7 +1224,7 @@ def _network_command_reason(tokens: list[str]) -> str | None:
     if index is None:
         return None
 
-    name = Path(tokens[index]).name
+    name = _command_program(tokens, index)
     args = tokens[index + 1:]
     if name in _NETWORK_COMMANDS:
         return name
@@ -962,8 +1244,27 @@ def _network_command_reason(tokens: list[str]) -> str | None:
     return None
 
 
-def _path_tokens(tokens: list[str]) -> list[str]:
+def _is_windows_switch(token: str) -> bool:
+    lowered = token.lower()
+    return bool(_WINDOWS_SHORT_SWITCH.fullmatch(token)) or (
+        lowered in _WINDOWS_MULTI_SWITCHES
+    )
+
+
+def _path_tokens(
+    tokens: list[str],
+    *,
+    windows: bool | None = None,
+) -> list[str]:
     """Extract path-like arguments, including redirections and assignments."""
+
+    if windows is None:
+        windows = os.name == "nt"
+    index = _command_index(tokens)
+    program = _command_program(tokens, index) if index is not None else ""
+    ignores_slash_switches = (
+        windows and program in _WINDOWS_SLASH_SWITCH_COMMANDS
+    )
 
     paths: list[str] = []
     expect_path = False
@@ -972,6 +1273,9 @@ def _path_tokens(tokens: list[str]) -> list[str]:
         if expect_path:
             paths.append(token)
             expect_path = False
+            continue
+
+        if ignores_slash_switches and _is_windows_switch(token):
             continue
 
         if token in {"<<", "<<-", "<<<"}:
@@ -1014,7 +1318,10 @@ def _path_tokens(tokens: list[str]) -> list[str]:
                 continue
 
             # Catch embedded paths such as python -c "open('/etc/passwd')".
-            for match in re.finditer(r"(?<![\w:/])(?:~|/)[^\s\"'`,;|&<>)]+", token):
+            for match in re.finditer(
+                r"(?<![\w:/])(?:[A-Za-z]:[\\/]|~|/)[^\s\"'`,;|&<>)]+",
+                token,
+            ):
                 candidate = match.group(0).rstrip(".,;:")
                 if "://" in token:
                     continue
@@ -1031,9 +1338,11 @@ def _looks_like_path(token: str) -> bool:
         return False
     if token in {".", "..", "~"}:
         return True
-    if re.fullmatch(r"\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?)", token):
+    if _SHELL_VAR_PATTERN.fullmatch(token) or _UNEXPANDED_WINDOWS_VAR.fullmatch(token):
         return True
-    if token.startswith(("/", "~/", "./", "../", "$HOME/", "${HOME}/")):
+    if re.match(r"^[A-Za-z]:[\\/]", token):
+        return True
+    if token.startswith(("/", "\\", "~/", ".\\", "..\\", "./", "../", "$HOME/", "${HOME}/")):
         return True
     if token.startswith("~") and len(token) > 1:
         return True
@@ -1041,7 +1350,9 @@ def _looks_like_path(token: str) -> bool:
     # ``open('/etc/passwd')`` are handled by the embedded-path scan instead.
     if any(char in token for char in "(){}[]\"'`"):
         return False
-    return "/" in token and not token.startswith("-")
+    if token.startswith("-"):
+        return False
+    return "/" in token or "\\" in token
 
 
 def _is_safe_device_path(token: str) -> bool:

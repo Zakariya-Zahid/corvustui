@@ -266,6 +266,9 @@ def cli(
     # silently trying to load a cloud model through Ollama.
     if model and ctx.get_parameter_source("provider") != click.core.ParameterSource.COMMANDLINE:
         provider = detect_provider_from_model(model).value
+    # Subcommands read the resolved provider from the parent context, so store
+    # the inferred value there as well (e.g. `--model gpt-4o bench`).
+    ctx.params["provider"] = provider
 
     if ctx.invoked_subcommand is None:
         asyncio.run(run_interactive(

@@ -11,6 +11,35 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def env_file_candidates() -> tuple[Path, ...]:
+    """Return .env files in load order: user home first, project cwd second.
+
+    Later files override earlier ones, so a project-local .env still takes
+    precedence over a global ``~/.env``.
+    """
+
+    home_env = Path.home() / ".env"
+    cwd_env = Path(".env")
+    try:
+        if home_env.resolve() == cwd_env.resolve():
+            return (cwd_env,)
+    except OSError:
+        pass
+    return (home_env, cwd_env)
+
+
+def active_env_file() -> Path:
+    """Return the .env file that credential saves should update."""
+
+    cwd_env = Path.cwd() / ".env"
+    if cwd_env.exists():
+        return cwd_env
+    home_env = Path.home() / ".env"
+    if home_env.exists():
+        return home_env
+    return cwd_env
+
+
 class ProviderType(str, Enum):
     """Supported LLM providers."""
 
@@ -35,7 +64,7 @@ class Settings(BaseSettings):
     """Global application settings loaded from environment and .env file."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=env_file_candidates(),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
