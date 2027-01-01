@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 import ddgs
@@ -299,6 +300,25 @@ async def test_shell_accepts_string_timeout():
     assert result.output == "ok"
 
 
+def test_shell_description_includes_platform_shell():
+    description = ShellTool().description
+    assert "Shell:" in description
+    if os.name == "nt":
+        assert "cmd" in description.lower() or "powershell" in description.lower()
+    else:
+        assert "posix" in description.lower()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows cmd.exe hint")
+@pytest.mark.asyncio
+async def test_shell_unknown_windows_command_includes_shell_hint():
+    result = await ShellTool().execute(command="definitely_not_a_real_command_12345")
+
+    assert not result.success
+    assert "cmd.exe" in result.error
+    assert "powershell" in result.error.lower()
+
+
 # --- Web search -----------------------------------------------------------
 
 
@@ -376,15 +396,49 @@ async def test_web_search_coerces_string_max_results(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_web_search_requires_key():
+async def test_web_search_without_key_falls_back_to_free_search(monkeypatch):
+    fake = install_ddgs(
+        monkeypatch,
+        [{"title": "Free result", "href": "https://example.test", "body": "B"}],
+    )
     tool = WebSearchTool()
     tool.api_key = None
 
     result = await tool.execute(query="corvus")
 
-    assert not result.success
-    assert "Tavily API key" in result.error
-    assert "duckduckgo_search" in result.error
+    assert result.success
+    assert "Free result" in result.output
+    assert fake.backends == ["duckduckgo,startpage"]
+
+
+@pytest.mark.asyncio
+async def test_web_search_falls_back_when_tavily_fails(monkeypatch):
+    class FailingAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, json):
+            raise RuntimeError("tavily down")
+
+    install_ddgs(
+        monkeypatch,
+        [{"title": "Free result", "href": "https://example.test", "body": "B"}],
+    )
+    monkeypatch.setattr(builtin.httpx, "AsyncClient", FailingAsyncClient)
+
+    tool = WebSearchTool()
+    tool.api_key = "test-key"
+    result = await tool.execute(query="corvus")
+
+    assert result.success
+    assert "Free result" in result.output
+    assert "tavily down" in result.metadata["fallback"]
 
 
 @pytest.mark.asyncio
@@ -417,12 +471,12 @@ class FakeDDGS:
 
 def install_ddgs(monkeypatch, results, errors=None):
     fake = FakeDDGS(results, errors or {})
-    monkeypatch.setattr(ddgs, "DDGS", lambda: fake)
+    monkeypatch.setattr(ddgs, "DDGS", lambda **kwargs: fake)
     return fake
 
 
 @pytest.mark.asyncio
-async def test_duckduckgo_first_backend_success(monkeypatch):
+async def test_duckduckgo_uses_resilient_engine_pool(monkeypatch):
     fake = install_ddgs(
         monkeypatch,
         [{"title": "T", "href": "https://example.test", "body": "B"}],
@@ -434,42 +488,48 @@ async def test_duckduckgo_first_backend_success(monkeypatch):
     assert "Title: T" in result.output
     assert "URL: https://example.test" in result.output
     assert result.metadata["result_count"] == 1
-    assert fake.backends == ["duckduckgo"]
+    assert fake.backends == ["duckduckgo,startpage"]
 
 
 @pytest.mark.asyncio
-async def test_duckduckgo_falls_back_to_next_backend(monkeypatch):
-    fake = install_ddgs(
-        monkeypatch,
+async def test_duckduckgo_retries_after_transient_failure(monkeypatch):
+    class FlakyDDGS(FakeDDGS):
+        def text(self, query, **kwargs):
+            self.backends.append(kwargs.get("backend"))
+            if len(self.backends) == 1:
+                raise RuntimeError("No results found.")
+            return self.results
+
+    fake = FlakyDDGS(
         [{"title": "Fallback", "href": "https://example.test", "body": "B"}],
-        errors={"duckduckgo": "blocked"},
+        {},
     )
+    monkeypatch.setattr(ddgs, "DDGS", lambda **kwargs: fake)
+    monkeypatch.setattr(builtin, "_SEARCH_RETRY_DELAY", 0)
 
     result = await DuckDuckGoSearchTool().execute(query="corvus")
 
     assert result.success
     assert "Fallback" in result.output
-    assert fake.backends == ["duckduckgo", "bing"]
+    assert fake.backends == ["duckduckgo,startpage"] * 2
 
 
 @pytest.mark.asyncio
-async def test_duckduckgo_all_backends_fail(monkeypatch):
+async def test_duckduckgo_all_attempts_fail(monkeypatch):
+    backend = "duckduckgo,startpage"
     fake = install_ddgs(
         monkeypatch,
         [],
-        errors={
-            "duckduckgo": "blocked",
-            "bing": "timeout",
-            "brave": "rate limited",
-        },
+        errors={backend: "blocked"},
     )
+    monkeypatch.setattr(builtin, "_SEARCH_RETRY_DELAY", 0)
 
     result = await DuckDuckGoSearchTool().execute(query="corvus")
 
     assert not result.success
-    assert "all backends" in result.error.lower()
-    assert "duckduckgo" in result.error
-    assert fake.backends == ["duckduckgo", "bing", "brave"]
+    assert "3 attempts" in result.error.lower()
+    assert "blocked" in result.error
+    assert fake.backends == [backend] * 3
 
 
 @pytest.mark.asyncio

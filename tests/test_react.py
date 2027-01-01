@@ -394,6 +394,72 @@ async def test_provider_error_stops_immediately():
 
 
 @pytest.mark.asyncio
+async def test_system_prompt_includes_runtime_environment():
+    provider = FakeProvider([text_response("ok")])
+    loop = make_loop(provider, ToolRegistry())
+
+    await loop.run("what time is it?")
+
+    system = provider.calls[0][0].content or ""
+    assert "Runtime context" in system
+    assert "Operating system:" in system
+    assert "Shell tool:" in system
+    assert "Current local date/time:" in system
+
+
+@pytest.mark.asyncio
+async def test_consecutive_tool_failures_stop_loop(monkeypatch):
+    monkeypatch.setattr(get_settings(), "max_tool_retries", 2)
+    responses = [tool_response(("explode", {})) for _ in range(4)]
+    provider = FakeProvider(responses)
+    registry = ToolRegistry()
+    calls = 0
+
+    async def explode() -> str:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("boom")
+
+    registry.register(FunctionTool("explode", "always fails", explode))
+    loop = make_loop(provider, registry, max_iterations=10)
+
+    result = await loop.run("try repeatedly")
+
+    assert result.status == IterationStatus.ERROR
+    assert "Stopped after 2 consecutive tool failures" in result.final_answer
+    assert "boom" in result.final_answer
+    assert calls == 2
+    assert len(result.steps) == 2
+
+
+@pytest.mark.asyncio
+async def test_successful_tool_resets_failure_streak(monkeypatch):
+    monkeypatch.setattr(get_settings(), "max_tool_retries", 2)
+    provider = FakeProvider([
+        tool_response(("explode", {})),
+        tool_response(("good", {})),
+        tool_response(("explode", {})),
+        text_response("done"),
+    ])
+    registry = ToolRegistry()
+
+    async def explode() -> str:
+        raise RuntimeError("boom")
+
+    async def good() -> str:
+        return "ok"
+
+    registry.register(FunctionTool("explode", "always fails", explode))
+    registry.register(FunctionTool("good", "works", good))
+    loop = make_loop(provider, registry, max_iterations=10)
+
+    result = await loop.run("recover between failures")
+
+    assert result.status == IterationStatus.COMPLETE
+    assert result.final_answer == "done"
+
+
+@pytest.mark.asyncio
 async def test_on_step_callback_receives_every_step():
     provider = FakeProvider([
         tool_response(("echo", {"value": "a"})),

@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from rich.console import Console
 
+from corvustui import environment
 from corvustui.config.settings import get_settings
 from corvustui.formatting import clean_final_answer
 from corvustui.providers import (
@@ -143,15 +144,25 @@ Action Input: {{"param": "value"}}
 Observation: result (provided by the system)
 
 Rules:
+- The Runtime context appended below is authoritative for OS, working
+  directory, shell, and current local date/time.
+- Answer current date/time questions for the local timezone (or a timezone
+  whose offset you know) directly from Runtime context, with NO tools.
 - For simple math/facts/general knowledge: answer directly, NO tools.
-- For current/specific info you don't know: USE TOOLS.
+- For current/specific info you don't know: USE TOOLS (prefer `web_search`).
+- Use `shell` only for real local actions, and write commands for the
+  configured shell. On Windows, `cmd.exe` syntax is the default; invoke
+  PowerShell explicitly when you need PowerShell syntax.
+- Never use `shell` to scrape search-engine results or web pages; if web
+  search fails, stop and explain the failure instead of trying to scrape.
 - For tasks that need three or more steps, first call `todo_write` with the
   complete plan. Update the list as you work, keep exactly one item
   `in_progress`, and mark items `completed` immediately.
 - Use only the exact tool names listed above.
 - Use the exact parameter names from each tool's parameters schema.
-- Use as many tool calls as the task needs; there is no fixed iteration cap.
-- If a tool fails: try an alternative, then answer from your own knowledge.
+- Use as many tool calls as the task needs while making progress.
+- If a tool fails: do not repeat the same call. Try at most one different
+  approach, then answer from your own knowledge or explain what failed.
 - Never write "TOOL_CALL:" or "Action:" in your final answer.
 - The final answer MUST be clean Markdown: short headings, bullet lists, and
   fenced code blocks. Do not include Thought/Action/Observation scaffolding."""
@@ -181,6 +192,9 @@ Rules:
         self.all_tool_calls = []
 
         system_content = self.system_prompt
+        runtime = environment.runtime_context()
+        if runtime not in system_content:
+            system_content = f"{system_content}\n\n{runtime}"
         if extra_system:
             system_content = f"{system_content}\n\n{extra_system}"
 
@@ -190,6 +204,7 @@ Rules:
         messages.append(Message(role=MessageRole.USER, content=user_input))
 
         consecutive_errors = 0
+        consecutive_tool_failures = 0
 
         iteration = 0
         while True:
@@ -269,6 +284,10 @@ Rules:
                         observation = await self._execute_tool(tc.name, tc.arguments)
                         duration_ms = (time.monotonic() - t0) * 1000
                         success = not observation.startswith(("Error:", "Tool error:", "Safety blocked:"))
+                        if success:
+                            consecutive_tool_failures = 0
+                        else:
+                            consecutive_tool_failures += 1
                         if on_event is not None:
                             on_event(ReActEvent(
                                 "tool_end",
@@ -331,6 +350,10 @@ Rules:
                     observation = await self._execute_tool(action, action_input)
                     duration_ms = (time.monotonic() - t0) * 1000
                     success = not observation.startswith(("Error:", "Tool error:", "Safety blocked:"))
+                    if success:
+                        consecutive_tool_failures = 0
+                    else:
+                        consecutive_tool_failures += 1
                     if on_event is not None:
                         on_event(ReActEvent(
                             "tool_end",
@@ -413,6 +436,24 @@ Rules:
             self.steps.append(step)
             if self.on_step:
                 self.on_step(step)
+
+            failure_limit = max(1, get_settings().max_tool_retries)
+            if consecutive_tool_failures >= failure_limit:
+                last_error = (step.observation or step.error or "").strip()
+                if len(last_error) > 600:
+                    last_error = last_error[:600] + "..."
+                return ReActResult(
+                    final_answer=(
+                        f"Stopped after {consecutive_tool_failures} consecutive "
+                        f"tool failures. Last error: {last_error}"
+                    ),
+                    steps=self.steps,
+                    total_iterations=iteration,
+                    status=IterationStatus.ERROR,
+                    total_tokens=self.total_tokens,
+                    tool_calls=self.all_tool_calls,
+                    errors=[last_error or "Tool failure"],
+                )
 
         last_error = self.steps[-1].error if self.steps else None
         limit = self.max_iterations if self.max_iterations is not None else iteration
