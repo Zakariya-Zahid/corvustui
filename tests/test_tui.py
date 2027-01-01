@@ -13,7 +13,11 @@ from textual.app import App, ComposeResult
 from textual.widgets import Static
 
 from corvustui.core.agent import AgentConfig
-from corvustui.providers import ProviderModelNotFoundError, ProviderType
+from corvustui.providers import (
+    ProviderModelNotFoundError,
+    ProviderType,
+    ProviderUnavailableError,
+)
 from corvustui.react.loop import IterationStatus, ReActEvent, ReActResult, ReActStep
 from corvustui.safety import ApprovalRequest
 from corvustui.tui import CorvusTUIApp
@@ -492,6 +496,178 @@ def test_injected_agent_is_reused():
     app = CorvusTUIApp(agent=agent)
 
     assert app._make_agent() is agent
+
+
+class SwitchProvider:
+    """Minimal provider used to test recovering from a failed TUI startup."""
+
+    def __init__(
+        self,
+        provider_type: ProviderType,
+        model: str,
+        *,
+        models: list[str] | None = None,
+        fail: str | None = None,
+    ) -> None:
+        self.provider_type = provider_type
+        self.model = model
+        self._models = models or []
+        self.fail = fail
+        self.entered = False
+        self.exited = False
+
+    async def __aenter__(self):
+        self.entered = True
+        return self
+
+    async def __aexit__(self, *args):
+        self.exited = True
+
+    async def validate_model(self) -> None:
+        if self.fail:
+            raise ProviderUnavailableError(self.fail, self.provider_type)
+
+    async def list_models(self) -> list[str]:
+        if self.fail:
+            raise ProviderUnavailableError(self.fail, self.provider_type)
+        return list(self._models)
+
+    def count_message_tokens(self, message) -> int:
+        return 1
+
+    def count_messages_tokens(self, messages) -> int:
+        return len(messages)
+
+
+def _install_recovery_providers(monkeypatch, openrouter_models: list[str]) -> None:
+    from corvustui.core import agent as agent_module
+
+    def fake_create(provider_type, model=None, **kwargs):
+        if provider_type == ProviderType.OLLAMA:
+            return SwitchProvider(
+                provider_type,
+                model or "qwen3.5:0.8b",
+                fail="Ollama is not reachable",
+            )
+        if provider_type == ProviderType.OPENROUTER:
+            return SwitchProvider(
+                provider_type,
+                model or openrouter_models[0],
+                models=openrouter_models,
+            )
+        raise AssertionError(f"Unexpected provider: {provider_type}")
+
+    from corvustui.config.settings import get_settings
+
+    monkeypatch.setattr(agent_module.ProviderFactory, "create", fake_create)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "openrouter_api_key", "sk-test-12345678")
+    monkeypatch.setattr(settings, "openrouter_base_url", "https://example.invalid/v1")
+
+
+async def test_tui_ctrl_o_recovers_from_failed_startup(monkeypatch):
+    models = ["opencode/big-pickle", "opencode/gpt-5-nano"]
+    _install_recovery_providers(monkeypatch, models)
+    app = CorvusTUIApp(
+        AgentConfig(provider_type=ProviderType.OLLAMA, enable_mcp=False)
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _wait_for(pilot, lambda: app._status_message == "Startup failed")
+        assert app._agent_ready is False
+
+        # Ctrl+O must still open the picker instead of silently doing nothing.
+        await pilot.press("ctrl+o")
+        await _wait_for(
+            pilot, lambda: isinstance(app.screen, ModelPickerScreen), timeout=3.0
+        )
+        entries = [
+            (e.provider_type, e.model) for e in app.screen.entries
+        ]
+        assert entries == [(ProviderType.OPENROUTER, model) for model in models]
+
+        # Selecting a reachable model re-initializes the agent and marks it ready.
+        await pilot.press("enter")
+        await _wait_for(pilot, lambda: app._agent_ready, timeout=3.0)
+        assert app.agent.provider.provider_type == ProviderType.OPENROUTER
+        assert app.agent.provider.model == "opencode/big-pickle"
+        assert app._status_message == "Ready"
+
+
+async def test_tui_models_command_recovers_from_failed_startup(monkeypatch):
+    models = ["opencode/big-pickle"]
+    _install_recovery_providers(monkeypatch, models)
+    app = CorvusTUIApp(
+        AgentConfig(provider_type=ProviderType.OLLAMA, enable_mcp=False)
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _wait_for(pilot, lambda: app._status_message == "Startup failed")
+        app.query_one("#input-area", InputArea).value = "/models opencode/big-pickle"
+        app.query_one("#prompt-input").focus()
+        await pilot.press("enter")
+        await _wait_for(pilot, lambda: app._agent_ready, timeout=3.0)
+        assert app.agent.provider.provider_type == ProviderType.OPENROUTER
+        assert app.agent.provider.model == "opencode/big-pickle"
+        assert app._status_message == "Ready"
+
+
+async def test_tui_connect_flow_reopens_model_picker_when_startup_failed(
+    monkeypatch, tmp_path
+):
+    models = ["opencode/big-pickle", "opencode/gpt-5-nano"]
+    from corvustui.config.settings import get_settings
+
+    _install_recovery_providers(monkeypatch, models)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "openrouter_api_key", None)
+    monkeypatch.chdir(tmp_path)
+
+    from corvustui.tui.widgets import connect_modal
+
+    async def fake_test_and_list(provider_type, timeout=8.0):
+        assert provider_type == ProviderType.OPENROUTER
+        return list(models), None
+
+    monkeypatch.setattr(connect_modal, "test_and_list_models", fake_test_and_list)
+
+    app = CorvusTUIApp(
+        AgentConfig(provider_type=ProviderType.OLLAMA, enable_mcp=False)
+    )
+
+    async with app.run_test(size=(110, 34)) as pilot:
+        await _wait_for(pilot, lambda: app._status_message == "Startup failed")
+
+        app.query_one("#input-area", InputArea).value = "/connect"
+        app.query_one("#prompt-input").focus()
+        await pilot.press("enter")
+        await _wait_for(
+            pilot, lambda: isinstance(app.screen, ConnectProviderScreen), timeout=3.0
+        )
+        screen = app.screen
+        screen.query_one("#connect-search").value = "OpenRouter"
+        await pilot.pause(0.05)
+        await pilot.press("enter")
+        await pilot.pause(0.05)
+
+        screen.query_one("#connect-key-input").value = "sk-test-12345678"
+        screen.query_one("#connect-url-input").value = "https://example.invalid/v1"
+        await pilot.click("#connect-save")
+
+        # Saving the provider must re-open the model picker even though the
+        # initial Ollama startup failed; otherwise the user is stuck.
+        await _wait_for(
+            pilot, lambda: isinstance(app.screen, ModelPickerScreen), timeout=5.0
+        )
+        entries = [(e.provider_type, e.model) for e in app.screen.entries]
+        assert entries == [(ProviderType.OPENROUTER, model) for model in models]
+
+        await pilot.press("enter")
+        await _wait_for(pilot, lambda: app._agent_ready, timeout=3.0)
+        assert app.agent.provider.provider_type == ProviderType.OPENROUTER
+        assert app.agent.provider.model == "opencode/big-pickle"
+        assert app._status_message == "Ready"
+        assert (tmp_path / ".env").exists()
 
 
 def test_tui_cli_requires_interactive_terminal(monkeypatch):

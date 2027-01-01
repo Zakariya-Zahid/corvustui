@@ -230,12 +230,20 @@ class CorvusTUIApp(App[None]):
         # widgets are still mounting.
         self._chat.clear_messages()
         try:
-            await self._enter_agent()
+            await self._enter_and_sync_agent()
         except Exception as exc:
+            self._agent_ready = False
             self._chat.append_error(f"Startup failed: {exc}")
             self._set_status("Startup failed", state="error")
-            return
 
+    async def _enter_and_sync_agent(self) -> None:
+        """Enter a fresh agent and sync all TUI widgets to it.
+
+        Raises if the provider cannot be initialized; callers decide how to
+        report the failure (initial startup vs. switching from a failed one).
+        """
+        self._agent_ready = False
+        await self._enter_agent()
         self._agent_ready = True
         assert self.agent is not None
         self._sync_todos_from_agent()
@@ -829,12 +837,36 @@ class CorvusTUIApp(App[None]):
         if not model:
             self._chat.append_error("Usage: /models <name>")
             return
-        if self.agent is None:
-            self._chat.append_error("Agent is not ready.")
-            return
         from corvustui.providers.detect import detect_provider_from_model
 
         resolved_provider = provider_type or detect_provider_from_model(model)
+
+        # Startup may have failed (for example, Ollama was not running).
+        # Choosing a reachable model from the picker or `/models <name>` is
+        # what lets the user recover without restarting the TUI.
+        if not self._agent_ready or self.agent is None:
+            if self._entered and self.agent is not None:
+                self._entered = False
+                try:
+                    await self.agent.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            previous_config = self.config
+            self.config = replace(
+                self.config,
+                provider_type=resolved_provider,
+                model=model,
+            )
+            try:
+                await self._enter_and_sync_agent()
+            except Exception as exc:
+                self._agent_ready = False
+                self.config = previous_config
+                self._chat.append_error(f"Could not switch model: {exc}")
+                return
+            self._prefs.record_recent(resolved_provider, model)
+            return
+
         try:
             await self.agent.switch_model(resolved_provider, model)
         except Exception as exc:
@@ -1000,18 +1032,29 @@ class CorvusTUIApp(App[None]):
 
     @work(exclusive=True, group="model_picker")
     async def action_open_model_picker(self) -> None:
-        if self.agent is None or not self._agent_ready:
-            return
         if self._busy:
             self._chat.append_error("Wait for the active turn before switching models.")
             return
-        current_provider = getattr(self.agent.provider, "provider_type", ProviderType.OLLAMA)
-        current_model = getattr(self.agent.provider, "model", "unknown")
+        # Allow the picker even when startup failed (e.g. Ollama is down):
+        # this is how the user selects a configured cloud provider/model to
+        # recover from a failed initial connection.
+        if self.agent is not None:
+            current_provider = getattr(
+                self.agent.provider, "provider_type", self.config.provider_type
+            )
+            current_model = getattr(self.agent.provider, "model", None) or "unknown"
+        else:
+            current_provider = self.config.provider_type
+            current_model = self.config.model or "unknown"
 
-        try:
-            active_models = await asyncio.wait_for(self.agent.provider.list_models(), timeout=8)
-        except Exception:
-            active_models = None
+        active_models: list[str] | None = None
+        if self._agent_ready and self.agent is not None:
+            try:
+                active_models = await asyncio.wait_for(
+                    self.agent.provider.list_models(), timeout=8
+                )
+            except Exception:
+                active_models = None
 
         entries, errors = await discover_all_models(current_provider, active_models)
         result: ModelPickerResult | None = await self.push_screen_wait(
