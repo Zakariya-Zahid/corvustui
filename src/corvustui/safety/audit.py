@@ -43,8 +43,12 @@ class AuditLogger:
             )
             try:
                 # ``os.open`` mode only applies on creation; tighten an
-                # existing file as well.
-                os.fchmod(descriptor, 0o600)
+                # existing file as well.  ``os.fchmod`` is POSIX-only.
+                fchmod = getattr(os, "fchmod", None)
+                if fchmod is not None:
+                    fchmod(descriptor, 0o600)
+                else:
+                    os.chmod(self.path, 0o600)
             except OSError:
                 pass
             with os.fdopen(descriptor, "a", encoding="utf-8") as handle:

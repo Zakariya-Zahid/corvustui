@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import ddgs
 import httpx
 import pytest
@@ -233,16 +235,22 @@ async def test_list_files_accepts_directory_alias(tmp_path):
 # --- Shell ----------------------------------------------------------------
 
 
+def _python_command(code: str) -> str:
+    """Build a shell command that works in both POSIX sh and Windows cmd."""
+
+    return f'"{sys.executable}" -c "{code}"'
+
+
 @pytest.mark.asyncio
 async def test_shell_accepts_sh_alias():
-    result = await ShellTool().execute(sh="printf alias")
+    result = await ShellTool().execute(sh=_python_command("print('alias')"))
     assert result.success
     assert result.output == "alias"
 
 
 @pytest.mark.asyncio
 async def test_shell_runs_primary_command():
-    result = await ShellTool().execute(command="printf primary")
+    result = await ShellTool().execute(command=_python_command("print('primary')"))
     assert result.success
     assert result.output == "primary"
 
@@ -250,7 +258,7 @@ async def test_shell_runs_primary_command():
 @pytest.mark.asyncio
 async def test_shell_ignores_output_file_alias():
     result = await ShellTool().execute(
-        sh="printf ok",
+        sh=_python_command("print('ok')"),
         output_file="some-model-confusion.txt",
     )
     assert result.success
@@ -273,14 +281,20 @@ async def test_shell_nonzero_exit():
 
 @pytest.mark.asyncio
 async def test_shell_timeout():
-    result = await ShellTool().execute(command="sleep 2", timeout=0.05)
+    result = await ShellTool().execute(
+        command=_python_command("import time; time.sleep(2)"),
+        timeout=0.05,
+    )
     assert not result.success
     assert "timed out" in result.error.lower()
 
 
 @pytest.mark.asyncio
 async def test_shell_accepts_string_timeout():
-    result = await ShellTool().execute(command="printf ok", timeout="5")
+    result = await ShellTool().execute(
+        command=_python_command("print('ok')"),
+        timeout="5",
+    )
     assert result.success
     assert result.output == "ok"
 

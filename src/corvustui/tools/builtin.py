@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import os
+import signal
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -272,6 +275,41 @@ class ListFilesTool(Tool):
             return ToolResult.err(str(e))
 
 
+async def _terminate_process_tree(process: asyncio.subprocess.Process) -> None:
+    """Stop a timed-out shell and any child processes it spawned."""
+
+    if os.name == "nt":
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/F",
+                "/T",
+                "/PID",
+                str(process.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await killer.wait()
+        except OSError:
+            pass
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+    try:
+        await process.wait()
+    except ProcessLookupError:
+        pass
+
+
 class ShellTool(Tool):
     """Execute shell commands."""
 
@@ -308,11 +346,17 @@ class ShellTool(Tool):
             timeout = 30
         try:
             work_dir = Path(cwd or ".").expanduser().resolve()
+            process_kwargs: dict[str, Any] = {}
+            if os.name == "nt":
+                process_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                process_kwargs["start_new_session"] = True
             process = await asyncio.create_subprocess_shell(
                 actual_command,
                 cwd=work_dir,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **process_kwargs,
             )
 
             try:
@@ -321,8 +365,7 @@ class ShellTool(Tool):
                     timeout=timeout,
                 )
             except TimeoutError:
-                process.kill()
-                await process.wait()
+                await _terminate_process_tree(process)
                 return ToolResult.err(f"Command timed out after {timeout}s")
 
             output = stdout.decode("utf-8", errors="replace").strip()

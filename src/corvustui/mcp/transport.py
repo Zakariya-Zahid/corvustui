@@ -45,9 +45,48 @@ _SAFE_ENV_KEYS = (
     "TMP",
     "TZ",
     "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
     "COMSPEC",
     "PATHEXT",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
 )
+
+
+def _signal_process(process: asyncio.subprocess.Process, *, force: bool) -> None:
+    """Signal the child process, using its process group when available.
+
+    ``os.killpg`` and ``os.getpgid`` are POSIX-only; Windows must fall back to
+    ``terminate``/``kill`` so closing an MCP server does not raise AttributeError.
+    """
+
+    if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+        try:
+            os.killpg(
+                os.getpgid(process.pid),
+                signal.SIGKILL if force else signal.SIGTERM,
+            )
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        if force:
+            process.kill()
+        else:
+            process.terminate()
+    except (ProcessLookupError, OSError):
+        pass
 
 
 class BaseTransport(ABC):
@@ -182,18 +221,15 @@ class StdioTransport(BaseTransport):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
             if process.returncode is None:
-                try:
-                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-                except (ProcessLookupError, PermissionError, OSError):
-                    process.terminate()
+                _signal_process(process, force=False)
                 try:
                     await asyncio.wait_for(process.wait(), timeout=2.0)
                 except TimeoutError:
+                    _signal_process(process, force=True)
                     try:
-                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        process.kill()
-                    await process.wait()
+                        await asyncio.wait_for(process.wait(), timeout=5.0)
+                    except TimeoutError:
+                        pass
 
         for task in (self._read_task, self._stderr_task):
             if task is not None:

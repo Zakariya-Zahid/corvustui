@@ -622,6 +622,9 @@ async def test_tui_connect_flow_reopens_model_picker_when_startup_failed(
     settings = get_settings()
     monkeypatch.setattr(settings, "openrouter_api_key", None)
     monkeypatch.chdir(tmp_path)
+    # Isolate credential persistence from a real ~/.env on the host.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
     from corvustui.tui.widgets import connect_modal
 
@@ -680,6 +683,30 @@ def test_tui_cli_requires_interactive_terminal(monkeypatch):
 
     assert result.exit_code != 0
     assert "interactive terminal" in result.output
+
+
+def test_save_provider_credentials_updates_existing_home_env(tmp_path, monkeypatch):
+    from corvustui.config.settings import active_env_file
+
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    home_env = home / ".env"
+    home_env.write_text("CORVUS_OPENAI_API_KEY=old\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(project)
+
+    assert active_env_file() == home_env
+    try:
+        save_provider_credentials(ProviderType.OPENAI, api_key="new-key-12345678")
+        assert "CORVUS_OPENAI_API_KEY=new-key-12345678" in home_env.read_text(
+            encoding="utf-8"
+        )
+        assert not (project / ".env").exists()
+    finally:
+        save_provider_credentials(ProviderType.OPENAI, api_key="", env_path=home_env)
 
 
 def test_connect_provider_specs_cover_all_provider_types():

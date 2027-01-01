@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -316,6 +318,8 @@ async def test_stdio_client_reports_server_crash():
 @pytest.mark.asyncio
 async def test_stdio_transport_can_filter_inherited_environment(monkeypatch):
     monkeypatch.setenv("CORVUS_PARENT_ONLY", "hidden")
+    monkeypatch.setenv("USERPROFILE", r"C:\Users\tester")
+    monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\tester\AppData\Local")
     transport = StdioTransport(
         server_command(),
         env={"CORVUS_CONFIGURED": "visible"},
@@ -327,12 +331,34 @@ async def test_stdio_transport_can_filter_inherited_environment(monkeypatch):
         configured = await client.call_tool("env", {"name": "CORVUS_CONFIGURED"})
         parent = await client.call_tool("env", {"name": "CORVUS_PARENT_ONLY"})
         path = await client.call_tool("env", {"name": "PATH"})
+        profile = await client.call_tool("env", {"name": "USERPROFILE"})
+        local_app_data = await client.call_tool("env", {"name": "LOCALAPPDATA"})
 
         assert configured.text == "visible"
         assert parent.text == "<unset>"
         assert path.text
+        assert profile.text == r"C:\Users\tester"
+        assert local_app_data.text == r"C:\Users\tester\AppData\Local"
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stdio_transport_close_without_process_groups(monkeypatch):
+    # Windows has no os.killpg/os.getpgid; simulate that on POSIX too.
+    monkeypatch.delattr(os, "killpg", raising=False)
+    monkeypatch.delattr(os, "getpgid", raising=False)
+    transport = StdioTransport(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )
+    await transport.start()
+    process = transport._process
+    assert process is not None
+
+    await asyncio.wait_for(transport.close(), timeout=10)
+
+    assert transport._process is None
+    assert process.returncode is not None
 
 
 # --- HTTP transport --------------------------------------------------------
