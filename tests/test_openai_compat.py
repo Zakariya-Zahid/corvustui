@@ -16,7 +16,7 @@ from corvustui.providers import (
     ProviderRateLimitError,
     ProviderType,
 )
-from corvustui.providers.openai_compat import OpenAIProvider
+from corvustui.providers.openai_compat import OpenAIProvider, OpenCodeProvider
 
 BASE_URL = "http://api.test/v1"
 
@@ -149,6 +149,34 @@ async def test_list_models_returns_live_names():
         assert await provider.list_models() == ["gpt-a", "gpt-b"]
     finally:
         await close_provider(provider)
+
+
+@pytest.mark.asyncio
+async def test_opencode_list_models_returns_chat_models_only():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/models"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "big-pickle", "type": "chat"},
+                    {"id": "gpt-image-2.5", "type": "image"},
+                    {"id": "text-embedding-3-small", "type": "embedding"},
+                    {"id": "legacy-model"},
+                ]
+            },
+        )
+
+    provider = OpenCodeProvider(
+        model="big-pickle", base_url=BASE_URL, api_key="test-key"
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider._client = client
+    try:
+        assert await provider.list_models() == ["big-pickle", "legacy-model"]
+    finally:
+        await client.aclose()
+        provider._client = None
 
 
 @pytest.mark.asyncio

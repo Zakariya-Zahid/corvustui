@@ -20,6 +20,7 @@ class ProviderType(str, Enum):
     GROQ = "groq"
     GEMINI = "gemini"
     OPENROUTER = "openrouter"
+    OPENCODE = "opencode"
     GROK = "grok"
 
 
@@ -58,6 +59,7 @@ class Settings(BaseSettings):
     groq_default_model: str = "llama-3.1-8b-instant"
     gemini_default_model: str = "gemini-1.5-flash"
     openrouter_default_model: str = "openai/gpt-4o-mini"
+    opencode_default_model: str = "kimi-k3"
     grok_default_model: str = "grok-2-latest"
 
     # Ollama
@@ -85,6 +87,10 @@ class Settings(BaseSettings):
     # OpenRouter
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+
+    # OpenCode (OpenCode Models, OpenAI-compatible inference API)
+    opencode_api_key: str | None = None
+    opencode_base_url: str = "https://opencode.ai/inference/openai/v1"
 
     # Grok (xAI)
     grok_api_key: str | None = None

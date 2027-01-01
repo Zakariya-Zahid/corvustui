@@ -41,7 +41,7 @@ CorvusTUI ships as a Python package with optional extras:
 
 | Extra | Purpose |
 |-------|---------|
-| (core) | CLI + all seven LLM providers + MCP + safety + benchmarks |
+| (core) | CLI + all eight LLM providers + MCP + safety + benchmarks |
 | `rag` | Persistent ChromaDB memory |
 | `tui` | Textual chat interface |
 | `dev` | Tests + lint |
@@ -337,7 +337,7 @@ A recorded live baseline is in `benchmarks/results/ollama-qwen3.5-0.8b.md`. It i
 
 ## Providers and Models
 
-Seven providers are supported:
+Eight providers are supported:
 
 | Provider | Notes |
 |----------|-------|
@@ -347,6 +347,7 @@ Seven providers are supported:
 | `groq` | Groq-hosted models |
 | `gemini` | Google Gemini |
 | `openrouter` | OpenRouter |
+| `opencode` | OpenCode Models (`https://opencode.ai/inference/openai/v1`) |
 | `grok` | xAI Grok |
 
 Select with `--provider` and `--model`:
@@ -505,6 +506,8 @@ Each result records: task_id, prompt, status, score, passed, latency_ms, iterati
 | `CORVUS_GROQ_API_KEY` | Groq API key |
 | `CORVUS_GEMINI_API_KEY` | Google Gemini API key |
 | `CORVUS_OPENROUTER_API_KEY` | OpenRouter API key |
+| `CORVUS_OPENCODE_API_KEY` | OpenCode API key |
+| `CORVUS_OPENCODE_BASE_URL` | OpenCode inference base URL (default `https://opencode.ai/inference/openai/v1`) |
 | `CORVUS_GROK_API_KEY` | xAI Grok API key |
 | `CORVUS_TAVILY_API_KEY` | Tavily web search API key |
 | `CORVUS_MCP_SERVERS_CONFIG` | Default MCP server config path |
@@ -543,7 +546,7 @@ See `.env.example` for all options.
 
 | Item | Detail |
 |------|--------|
-| Providers | 7: Ollama, OpenAI, Anthropic, Groq, Gemini, OpenRouter, Grok |
+| Providers | 8: Ollama, OpenAI, Anthropic, Groq, Gemini, OpenRouter, OpenCode, Grok |
 | Built-in tools | 7: read_file, write_file, edit_file, list_files, shell, web_search, duckduckgo_search |
 | MCP transports | stdio + Streamable HTTP |
 | Default audit path | `~/.corvustui/audit.jsonl` (mode `0600`) |

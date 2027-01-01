@@ -371,6 +371,7 @@ class ProviderFactory:
                 ProviderType.GROQ: settings.groq_default_model,
                 ProviderType.GEMINI: settings.gemini_default_model,
                 ProviderType.OPENROUTER: settings.openrouter_default_model,
+                ProviderType.OPENCODE: settings.opencode_default_model,
                 ProviderType.GROK: settings.grok_default_model,
             }.get(provider_type, settings.default_model)
 
@@ -393,6 +394,9 @@ class ProviderFactory:
         elif provider_type == ProviderType.OPENROUTER:
             kwargs.setdefault("api_key", settings.openrouter_api_key)
             kwargs.setdefault("base_url", settings.openrouter_base_url)
+        elif provider_type == ProviderType.OPENCODE:
+            kwargs.setdefault("api_key", settings.opencode_api_key)
+            kwargs.setdefault("base_url", settings.opencode_base_url)
         elif provider_type == ProviderType.GROK:
             kwargs.setdefault("api_key", settings.grok_api_key)
             kwargs.setdefault("base_url", settings.grok_base_url)
