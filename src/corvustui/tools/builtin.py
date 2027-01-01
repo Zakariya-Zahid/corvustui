@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from corvustui import environment
 from corvustui.config.settings import get_settings
 from corvustui.todos import TodoStore
 from corvustui.tools.base import Tool, ToolResult
@@ -19,6 +20,24 @@ from corvustui.tools.registry import ToolRegistry
 
 # Keep tool observations bounded so one tool call cannot blow up the context.
 MAX_TOOL_OUTPUT = 12_000
+# ddgs disables some engines depending on version; these public text engines
+# are enabled in ddgs 9.x and give a fast, reliable free-search fallback pool.
+_SEARCH_BACKENDS = "duckduckgo,startpage"
+_SEARCH_ATTEMPTS = 3
+_SEARCH_RETRY_DELAY = 0.25
+
+
+def _format_search_results(results: list[dict[str, Any]], max_results: int) -> str:
+    formatted = []
+    for r in results[:max_results]:
+        content = r.get("content") or r.get("body") or r.get("snippet") or ""
+        content, _ = _truncate(content, 500)
+        formatted.append(
+            f"Title: {r.get('title') or 'N/A'}\n"
+            f"URL: {r.get('url') or r.get('href') or 'N/A'}\n"
+            f"Content: {content}"
+        )
+    return "\n\n---\n\n".join(formatted)
 
 
 def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT) -> tuple[str, bool]:
@@ -328,6 +347,12 @@ class ShellTool(Tool):
         "required": ["command"],
     }
 
+    def __init__(self) -> None:
+        self.description = (
+            "Execute a shell command and return output. "
+            f"Shell: {environment.shell_summary()}."
+        )
+
     async def execute(
         self,
         command: str = "",
@@ -366,12 +391,15 @@ class ShellTool(Tool):
                 )
             except TimeoutError:
                 await _terminate_process_tree(process)
-                return ToolResult.err(f"Command timed out after {timeout}s")
+                return ToolResult.err(
+                    f"Command timed out after {timeout}s in {environment.shell_name()}"
+                )
 
             output = stdout.decode("utf-8", errors="replace").strip()
             error = stderr.decode("utf-8", errors="replace").strip()
             output, output_truncated = _truncate(output)
             error, error_truncated = _truncate(error)
+            shell = environment.shell_name()
 
             if process.returncode == 0:
                 text = output
@@ -382,8 +410,23 @@ class ShellTool(Tool):
                     returncode=0,
                     truncated=output_truncated or error_truncated,
                 )
+
+            hint = ""
+            if os.name == "nt":
+                combined = f"{error}\n{output}".lower()
+                if (
+                    process.returncode == 9009
+                    or "not recognized" in combined
+                    or "not found" in combined
+                ):
+                    hint = (
+                        "\nHint: shell commands run in cmd.exe on Windows. "
+                        "Use Windows cmd syntax, or explicitly run PowerShell "
+                        'commands with: powershell -NoProfile -Command "..."'
+                    )
             return ToolResult.err(
-                f"Command failed (exit {process.returncode}):\n{error}\n{output}",
+                f"Command failed (exit {process.returncode}) in {shell}:\n"
+                f"{error}\n{output}{hint}",
                 returncode=process.returncode,
                 stdout=output,
                 stderr=error,
@@ -394,10 +437,14 @@ class ShellTool(Tool):
 
 
 class WebSearchTool(Tool):
-    """Search the web using Tavily API (requires API key)."""
+    """Search the web with Tavily when configured, free search otherwise."""
 
     name = "web_search"
-    description = "Search the web for current information (requires Tavily API key)"
+    description = (
+        "Search the web for current information. Uses Tavily when "
+        "CORVUS_TAVILY_API_KEY is configured; otherwise falls back to free "
+        "web search without requiring an API key."
+    )
     requires_network = True
     parameters = {
         "type": "object",
@@ -418,11 +465,12 @@ class WebSearchTool(Tool):
             return ToolResult.err("Missing required parameter: query (or search)")
         max_results = max(1, min(_as_int(max_results, 5), 20))
         if not self.api_key:
-            return ToolResult.err(
-                "Tavily API key not configured. Set CORVUS_TAVILY_API_KEY in .env, "
-                "or use 'duckduckgo_search' for free search."
+            return await DuckDuckGoSearchTool().execute(
+                query=actual_query,
+                max_results=max_results,
             )
 
+        tavily_error = ""
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 response = await client.post(
@@ -435,39 +483,54 @@ class WebSearchTool(Tool):
                     },
                 )
                 if response.status_code == 401:
-                    return ToolResult.err("Tavily rejected the API key (401). Check CORVUS_TAVILY_API_KEY.")
+                    raise RuntimeError(
+                        "Tavily rejected the API key (401). "
+                        "Check CORVUS_TAVILY_API_KEY."
+                    )
                 response.raise_for_status()
                 data = response.json()
 
             results = data.get("results", [])
-            formatted = []
-            for r in results[:max_results]:
-                content = r.get("content") or ""
-                content, _ = _truncate(content, 500)
-                formatted.append(
-                    f"Title: {r.get('title') or 'N/A'}\n"
-                    f"URL: {r.get('url') or 'N/A'}\n"
-                    f"Content: {content}"
-                )
-
+            formatted = _format_search_results(results, max_results)
             return ToolResult.ok(
-                "\n\n---\n\n".join(formatted) if formatted else "No results found",
+                formatted if formatted else "No results found",
                 query=actual_query,
-                result_count=len(formatted),
+                result_count=len(results[:max_results]),
             )
         except httpx.HTTPStatusError as e:
-            return ToolResult.err(
-                f"Tavily search failed (HTTP {e.response.status_code}): {e.response.text[:300]}"
+            tavily_error = (
+                f"Tavily search failed (HTTP {e.response.status_code}): "
+                f"{e.response.text[:300]}"
             )
         except Exception as e:
-            return ToolResult.err(f"Search failed: {e}")
+            tavily_error = f"Tavily search failed: {e}"
+
+        # A missing/expired/rate-limited Tavily key should still let the agent
+        # answer with free search instead of failing the whole task.
+        fallback = await DuckDuckGoSearchTool().execute(
+            query=actual_query,
+            max_results=max_results,
+        )
+        if fallback.success:
+            return ToolResult.ok(
+                fallback.output or "No results found",
+                query=actual_query,
+                result_count=fallback.metadata.get("result_count", 0),
+                fallback=tavily_error,
+            )
+        return ToolResult.err(
+            f"{tavily_error}; free search fallback failed: {fallback.error}"
+        )
 
 
 class DuckDuckGoSearchTool(Tool):
-    """Search the web using DuckDuckGo HTML scraping (free, no API key)."""
+    """Search the web using free public search engines (no API key)."""
 
     name = "duckduckgo_search"
-    description = "Search the web using DuckDuckGo (free, no API key required). Note: Rate limited, may trigger CAPTCHAs with heavy use."
+    description = (
+        "Search the web for current information (free, no API key required; "
+        "uses public search engines and may be rate limited)."
+    )
     requires_network = True
     parameters = {
         "type": "object",
@@ -495,55 +558,46 @@ class DuckDuckGoSearchTool(Tool):
         except ImportError:
             return ToolResult.err("ddgs not installed. Run: pip install ddgs")
 
-        try:
-            ddgs = DDGSClient()
+        def _search_once() -> list[dict[str, Any]]:
+            client = DDGSClient(timeout=10)
+            return list(client.text(
+                actual_query,
+                max_results=max_results,
+                backend=_SEARCH_BACKENDS,
+                region="us-en",
+                safesearch="moderate",
+            ))
 
-            # Try backends in order. Keep the last real error so a total
-            # failure is reported as an error instead of "No results found".
-            results: list[dict[str, Any]] = []
-            errors: list[str] = []
-            for backend in ["duckduckgo", "bing", "brave"]:
-                try:
-                    results = list(ddgs.text(
-                        actual_query,
-                        max_results=max_results,
-                        backend=backend,
-                        region="us-en",
-                        safesearch="moderate",
-                        timeout=15,
-                    ))
-                    if results:
-                        break
-                except Exception as exc:
-                    errors.append(f"{backend}: {exc}")
-                    continue
+        results: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for attempt in range(_SEARCH_ATTEMPTS):
+            try:
+                results = await asyncio.to_thread(_search_once)
+            except Exception as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+                results = []
+                if attempt + 1 < _SEARCH_ATTEMPTS:
+                    await asyncio.sleep(_SEARCH_RETRY_DELAY)
+                continue
+            if results:
+                break
+            # A clean empty response is not a transient failure.
+            break
 
-            if not results:
-                if errors and len(errors) == 3:
-                    return ToolResult.err(
-                        "DuckDuckGo search failed on all backends: " + "; ".join(errors)
-                    )
-                return ToolResult.ok("No results found", query=actual_query, result_count=0)
-
-            formatted = []
-            for r in results[:max_results]:
-                title = r.get("title") or "N/A"
-                url = r.get("href") or r.get("url") or "N/A"
-                body = r.get("body") or r.get("content") or r.get("snippet") or ""
-                body, _ = _truncate(body, 500)
-                formatted.append(
-                    f"Title: {title}\n"
-                    f"URL: {url}\n"
-                    f"Content: {body}"
+        if not results:
+            if errors and len(errors) >= _SEARCH_ATTEMPTS:
+                return ToolResult.err(
+                    f"Web search failed after {_SEARCH_ATTEMPTS} attempts: "
+                    + "; ".join(errors)
                 )
+            return ToolResult.ok("No results found", query=actual_query, result_count=0)
 
-            return ToolResult.ok(
-                "\n\n---\n\n".join(formatted),
-                query=actual_query,
-                result_count=len(formatted),
-            )
-        except Exception as e:
-            return ToolResult.err(f"DuckDuckGo search failed: {e}")
+        formatted = _format_search_results(results, max_results)
+        return ToolResult.ok(
+            formatted,
+            query=actual_query,
+            result_count=len(results[:max_results]),
+        )
 
 
 class TodoWriteTool(Tool):
