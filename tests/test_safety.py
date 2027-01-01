@@ -410,8 +410,18 @@ def test_windows_recursive_delete_commands_are_denied(tmp_path, command):
 @pytest.mark.parametrize(
     "command",
     [
-        'cmd /c "rd /s /q ."',
-        'cmd.exe /c "Remove-Item -Recurse -Force ."',
+        pytest.param(
+            'cmd /c "rd /s /q ."',
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows cmd switch syntax"
+            ),
+        ),
+        pytest.param(
+            'cmd.exe /c "Remove-Item -Recurse -Force ."',
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows cmd switch syntax"
+            ),
+        ),
         'powershell -Command "Remove-Item -Recurse -Force ."',
         'pwsh -NoProfile -Command "rd /s /q ."',
     ],
@@ -423,6 +433,26 @@ def test_nested_windows_shell_destructive_commands_are_denied(tmp_path, command)
 
     assert not allowed
     assert rule == "shell_denylist"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'cmd /c "rd /s /q ."',
+        'cmd.exe /c "Remove-Item -Recurse -Force ."',
+        'powershell -Command "Remove-Item -Recurse -Force ."',
+        'pwsh -NoProfile -Command "rd /s /q ."',
+    ],
+)
+def test_windows_nested_shell_commands_are_expanded(command, tmp_path):
+    from corvustui.safety.policy import _destructive_rm_reason, _expand_command
+
+    segments = _expand_command(command, windows=True)
+
+    assert any(
+        _destructive_rm_reason(segment, protected=(tmp_path,)) == "."
+        for segment in segments
+    )
 
 
 def test_windows_paths_are_not_mangled_by_tokenisation():
